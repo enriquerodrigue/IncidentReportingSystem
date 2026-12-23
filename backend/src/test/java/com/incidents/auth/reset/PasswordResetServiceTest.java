@@ -105,6 +105,7 @@ class PasswordResetServiceTest {
         PasswordResetToken token = new PasswordResetToken(officer, PasswordResetService.sha256("abc"), NOW_LDT.plusMinutes(5));
         when(tokenRepository.findByTokenHash(PasswordResetService.sha256("abc"))).thenReturn(Optional.of(token));
         when(passwordEncoder.encode("new-password-123")).thenReturn("new-hash");
+        when(userRepository.findById(any())).thenReturn(Optional.of(officer));
 
         service.resetPassword("abc", "new-password-123");
 
@@ -146,6 +147,7 @@ class PasswordResetServiceTest {
         officer.setActive(false);
         PasswordResetToken token = new PasswordResetToken(officer, PasswordResetService.sha256("abc"), NOW_LDT.plusMinutes(5));
         when(tokenRepository.findByTokenHash(anyString())).thenReturn(Optional.of(token));
+        when(userRepository.findById(any())).thenReturn(Optional.of(officer));
 
         assertThatThrownBy(() -> service.resetPassword("abc", "new-password-123"))
                 .isInstanceOf(InvalidResetTokenException.class);

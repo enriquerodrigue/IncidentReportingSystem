@@ -107,6 +107,8 @@ You need an AWS account, the [AWS CLI](https://aws.amazon.com/cli/) signed in (`
    aws cloudformation describe-stacks --region us-east-1 --stack-name incidents --query "Stacks[0].Outputs" --output table
    ```
    If your account already has the GitHub identity provider (from another project), add `CreateGitHubOidcProvider=false`.
+   New AWS accounts only work in their home region (shown at settings.aws.com → Projects → your project → Additional info), so use that region everywhere.
+   On Windows PowerShell, end continued lines with a backtick `` ` `` instead of `\`.
 2. **Connect GitHub.** In the repository's Settings:
    - Environments → New environment → `production` (optionally add yourself as a required reviewer to approve each deploy).
    - Secrets and variables → Actions → Variables: `AWS_REGION` (e.g. `us-east-1`) and `AWS_DEPLOY_ROLE_ARN` (the `DeployRoleArn` output).
@@ -123,7 +125,7 @@ You need an AWS account, the [AWS CLI](https://aws.amazon.com/cli/) signed in (`
 - **Email:** off by default. To send reset links and notifications, verify a sender in Amazon SES, create SMTP credentials, put them in the `incidents/mail` secret, and redeploy.
 - **Demo data** is off in AWS. The demo passwords are public in this README, so only set the GitHub variable `DEMO_DATA=true` for a throwaway environment.
 - **Logs / shell:** `aws ssm start-session --target <InstanceId>`, then `cd /opt/incidents && sudo docker compose logs -f backend`.
-- **Database:** private (reachable only from the app server), encrypted, daily backups kept 7 days, deletion protection on.
+- **Database:** private (reachable only from the app server), encrypted, deletion protection on. Automatic backups are kept 1 day by default, because free-plan accounts don't allow longer; on a paid plan add `DbBackupRetentionDays=7` to the deploy command.
 - **Teardown:** turn off deletion protection (`aws rds modify-db-instance --db-instance-identifier incidents-db --no-deletion-protection --apply-immediately`), then `aws cloudformation delete-stack --stack-name incidents`. A final database snapshot is kept; delete it in the RDS console if you don't need it.
 
 ## Project layout

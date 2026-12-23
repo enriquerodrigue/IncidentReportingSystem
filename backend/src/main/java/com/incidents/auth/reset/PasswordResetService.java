@@ -98,7 +98,11 @@ public class PasswordResetService {
                 .filter(t -> t.isUsable(now))
                 .orElseThrow(InvalidResetTokenException::new);
 
-        User user = resetToken.getUser();
+        // Read the account fresh instead of through the token: if the persistence context was cleared earlier
+        // in the same transaction (invalidateOpenTokens does that), the token's user can be a detached copy,
+        // and a new password set on it would silently never be saved.
+        User user = userRepository.findById(resetToken.getUser().getId())
+                .orElseThrow(InvalidResetTokenException::new);
         if (!user.isActive()) {
             throw new InvalidResetTokenException();
         }
