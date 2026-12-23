@@ -1,12 +1,24 @@
-name: CI
+name: CI/CD
+
+# Every push and pull request: backend tests + coverage, frontend lint/tests/build, Docker builds.
+# Pushes to main also deploy to AWS (EC2 + RDS) once the AWS variables are set - see README "Deploy to AWS".
 
 on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:     # "Run workflow" button: re-run the pipeline (and deploy, on main) by hand
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   backend:
+    name: Backend tests
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -20,12 +32,32 @@ jobs:
           cache: maven
       - name: Build, test and coverage report
         run: mvn -B verify
+      - name: Test summary
+        if: always()
+        run: |
+          python3 - <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          import glob, xml.etree.ElementTree as ET
+          t = f = e = s = 0
+          for p in glob.glob('target/surefire-reports/TEST-*.xml') + glob.glob('target/failsafe-reports/TEST-*.xml'):
+              r = ET.parse(p).getroot()
+              t += int(r.get('tests', 0)); f += int(r.get('failures', 0)); e += int(r.get('errors', 0)); s += int(r.get('skipped', 0))
+          print(f"### Backend tests\n{t} run, {t - f - e - s} passed, {f} failed, {e} errors, {s} skipped")
+          PY
+          if [ -f target/site/jacoco/jacoco.csv ]; then
+            awk -F, 'NR>1 {m+=$8; c+=$9} END {if (m+c) printf "\nLine coverage: %.1f%%\n", 100*c/(m+c)}' \
+              target/site/jacoco/jacoco.csv >> "$GITHUB_STEP_SUMMARY"
+          fi
       - uses: actions/upload-artifact@v4
+        if: always()
         with:
-          name: jacoco-report
-          path: backend/target/site/jacoco
+          name: backend-reports
+          path: |
+            backend/target/site/jacoco
+            backend/target/surefire-reports
+          if-no-files-found: ignore
 
   frontend:
+    name: Frontend lint, tests and build
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -39,5 +71,159 @@ jobs:
           cache-dependency-path: frontend/package-lock.json
       - run: npm ci
       - run: npm run lint
-      - run: npm test -- --passWithNoTests
+      - run: npm test
       - run: npm run build
+
+  images:
+    name: Docker images build
+    # On main the deploy job builds and pushes the images itself
+    if: github.event_name == 'pull_request' || vars.AWS_DEPLOY_ROLE_ARN == ''
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        app: [backend, frontend]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/build-push-action@v6
+        with:
+          context: ${{ matrix.app }}
+          push: false
+          cache-from: type=gha,scope=${{ matrix.app }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.app }}
+
+  deploy:
+    name: Deploy to AWS
+    needs: [backend, frontend]
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
+      vars.AWS_DEPLOY_ROLE_ARN != ''
+    runs-on: ubuntu-latest
+    environment:
+      name: production
+      url: ${{ steps.stack.outputs.AppUrl }}
+    concurrency:
+      group: deploy-production
+      cancel-in-progress: false     # never interrupt a deploy halfway
+    permissions:
+      contents: read
+      id-token: write               # lets the job sign in to AWS with OIDC (no stored AWS keys)
+    env:
+      AWS_REGION: ${{ vars.AWS_REGION }}
+      STACK_NAME: ${{ vars.AWS_STACK_NAME || 'incidents' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Sign in to AWS
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      - name: Read stack outputs
+        id: stack
+        run: |
+          aws cloudformation describe-stacks --stack-name "$STACK_NAME" \
+            --query 'Stacks[0].Outputs[].[OutputKey,OutputValue]' --output text \
+            | while read -r key value; do echo "$key=$value" >> "$GITHUB_OUTPUT"; done
+
+      - name: Sign in to ECR
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Build and push backend
+        uses: docker/build-push-action@v6
+        with:
+          context: backend
+          platforms: linux/amd64
+          push: true
+          tags: ${{ steps.stack.outputs.BackendRepositoryUri }}:${{ github.sha }}
+          cache-from: type=gha,scope=backend
+          cache-to: type=gha,mode=max,scope=backend
+
+      - name: Build and push frontend
+        uses: docker/build-push-action@v6
+        with:
+          context: frontend
+          platforms: linux/amd64
+          push: true
+          tags: ${{ steps.stack.outputs.FrontendRepositoryUri }}:${{ github.sha }}
+          cache-from: type=gha,scope=frontend
+          cache-to: type=gha,mode=max,scope=frontend
+
+      - name: Deploy on the server (SSM Run Command)
+        env:
+          INSTANCE_ID: ${{ steps.stack.outputs.InstanceId }}
+          BACKEND_IMAGE: ${{ steps.stack.outputs.BackendRepositoryUri }}:${{ github.sha }}
+          FRONTEND_IMAGE: ${{ steps.stack.outputs.FrontendRepositoryUri }}:${{ github.sha }}
+          DB_HOST: ${{ steps.stack.outputs.DbHost }}
+          APP_URL: ${{ steps.stack.outputs.AppUrl }}
+          DEMO_DATA: ${{ vars.DEMO_DATA == 'true' && 'true' || 'false' }}
+          DB_SECRET: ${{ steps.stack.outputs.DbSecretArn }}
+          JWT_SECRET: ${{ steps.stack.outputs.JwtSecretArn }}
+          ADMIN_SECRET: ${{ steps.stack.outputs.AdminSecretArn }}
+          MAIL_SECRET: ${{ steps.stack.outputs.MailSecretArn }}
+        run: |
+          # Ship the compose file and deploy script inside the command (nothing secret: the server reads secrets itself)
+          python3 - <<'PY' > params.json
+          import base64, json, os, shlex
+          b64 = lambda p: base64.b64encode(open(p, 'rb').read()).decode()
+          args = ' '.join(shlex.quote(os.environ[k]) for k in [
+              'AWS_REGION', 'BACKEND_IMAGE', 'FRONTEND_IMAGE', 'DB_HOST', 'APP_URL', 'DEMO_DATA',
+              'DB_SECRET', 'JWT_SECRET', 'ADMIN_SECRET', 'MAIL_SECRET'])
+          print(json.dumps({
+              'commands': [
+                  'set -e',
+                  'mkdir -p /opt/incidents',
+                  f"echo {b64('deploy/docker-compose.prod.yml')} | base64 -d > /opt/incidents/docker-compose.yml",
+                  f"echo {b64('deploy/remote-deploy.sh')} | base64 -d > /opt/incidents/deploy.sh",
+                  f'bash /opt/incidents/deploy.sh {args}',
+              ],
+              'executionTimeout': ['1200'],
+          }))
+          PY
+          # A brand-new server takes a few minutes to register with SSM, so retry for up to 10 minutes
+          command_id=""
+          for attempt in $(seq 1 20); do
+            if command_id=$(aws ssm send-command \
+                --instance-ids "$INSTANCE_ID" \
+                --document-name AWS-RunShellScript \
+                --comment "Deploy ${GITHUB_SHA::7}" \
+                --parameters file://params.json \
+                --query Command.CommandId --output text); then
+              break
+            fi
+            echo "Server not reachable through SSM yet (attempt $attempt), waiting..."
+            command_id=""
+            sleep 30
+          done
+          [ -n "$command_id" ] || { echo "Could not reach the server through SSM"; exit 1; }
+          echo "SSM command $command_id"
+
+          status=Pending
+          for _ in $(seq 1 150); do
+            sleep 8
+            status=$(aws ssm get-command-invocation --command-id "$command_id" --instance-id "$INSTANCE_ID" \
+              --query Status --output text 2>/dev/null || echo Pending)
+            case "$status" in Pending|InProgress|Delayed) continue ;; *) break ;; esac
+          done
+
+          echo "::group::Server output"
+          aws ssm get-command-invocation --command-id "$command_id" --instance-id "$INSTANCE_ID" \
+            --query '[StandardOutputContent,StandardErrorContent]' --output text || true
+          echo "::endgroup::"
+          echo "Deploy status: $status"
+          [ "$status" = Success ]
+
+      - name: Smoke test
+        env:
+          APP_URL: ${{ steps.stack.outputs.AppUrl }}
+        run: |
+          curl -fsS --retry 5 --retry-delay 5 --retry-all-errors -o /dev/null "$APP_URL/"
+          # The API must answer through nginx; without a token it says 401
+          code=$(curl -s -o /dev/null -w '%{http_code}' "$APP_URL/api/reference/locations")
+          echo "GET /api/reference/locations -> $code"
+          [ "$code" = 401 ]
+          echo "### Deployed ${GITHUB_SHA::7} to $APP_URL" >> "$GITHUB_STEP_SUMMARY"

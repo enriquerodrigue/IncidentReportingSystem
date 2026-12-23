@@ -6,3 +6,12 @@ spring:
     driver-class-name: org.h2.Driver
   flyway:
     enabled: true
+  jpa:
+    hibernate:
+      # H2 reports MySQL TEXT columns as CLOB, which Hibernate's schema check rejects.
+      # Real runs against MySQL still validate (ddl-auto: validate in application.yml).
+      ddl-auto: none
+
+app:
+  demo-data:
+    enabled: false

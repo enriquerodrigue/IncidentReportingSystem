@@ -15,17 +15,31 @@ services:
       interval: 5s
       retries: 20
 
+  # Local mail catcher: the app sends reset emails here instead of the real internet.
+  # Read them at http://localhost:8025
+  mailpit:
+    image: axllent/mailpit:latest
+    ports:
+      - "1025:1025"   # SMTP (the backend sends to this)
+      - "8025:8025"   # web inbox
+
   backend:
     build: ./backend
     depends_on:
       mysql:
         condition: service_healthy
+      mailpit:
+        condition: service_started
     environment:
+      MAIL_HOST: mailpit
+      MAIL_PORT: 1025
+      FRONTEND_URL: http://localhost:3000
       DB_URL: jdbc:mysql://mysql:3306/incident_db?useSSL=false&allowPublicKeyRetrieval=true&serverTimezone=UTC
       DB_USERNAME: ${DB_USERNAME:-incident}
       DB_PASSWORD: ${DB_PASSWORD:-incident_dev}
       JWT_SECRET: ${JWT_SECRET:-ZGV2LW9ubHktc2VjcmV0LWNoYW5nZS1tZS1iZWZvcmUtZGVwbG95aW5nLTEyMzQ1Njc4}
       CORS_ORIGINS: http://localhost:3000
+      DEMO_DATA: ${DEMO_DATA:-true}
     ports:
       - "8080:8080"
 

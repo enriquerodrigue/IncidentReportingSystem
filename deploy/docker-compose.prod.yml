@@ -1,0 +1,24 @@
+# Production stack on the EC2 server. The database is RDS, so there is no mysql service here.
+# deploy/remote-deploy.sh writes .env next to this file (images, database, secrets) and runs it.
+services:
+  backend:
+    image: ${BACKEND_IMAGE}
+    restart: unless-stopped
+    env_file: .env
+    ports:
+      - "127.0.0.1:8080:8080"   # only reachable from the server itself (health checks); the web goes through nginx
+    mem_limit: 700m
+    logging:
+      driver: json-file
+      options: { max-size: 10m, max-file: "3" }
+
+  frontend:
+    image: ${FRONTEND_IMAGE}
+    restart: unless-stopped
+    depends_on: [backend]
+    ports:
+      - "80:80"
+    mem_limit: 64m
+    logging:
+      driver: json-file
+      options: { max-size: 10m, max-file: "3" }
